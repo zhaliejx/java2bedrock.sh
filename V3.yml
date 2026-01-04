@@ -1,0 +1,239 @@
+name: Conversion Request
+
+on:
+  issues:
+    types:
+      - labeled
+
+jobs:
+  get-pack-info:
+    name: Parse Issue Inputs
+    runs-on: ubuntu-latest
+    if: github.event.label.name == 'conversion'
+    permissions:
+      issues: read
+    timeout-minutes: 5
+    outputs:
+      pack_url: ${{ steps.organize-inputs.outputs.PACK_URL }}
+      default_pack_url: ${{ steps.organize-inputs.outputs.DEFAULT_PACK_URL }}
+      merge_pack_url: ${{ steps.organize-inputs.outputs.MERGE_PACK_URL }}
+      default_assets_version: ${{ steps.organize-inputs.outputs.DEFAULT_ASSETS_VERSION }}
+      block_material: ${{ steps.organize-inputs.outputs.BLOCK_MATERIAL }}
+      attachable_material: ${{ steps.organize-inputs.outputs.ATTACHABLE_MATERIAL }}
+      archive_scratch: ${{ steps.organize-inputs.outputs.ARCHIVE_SCRATCH }}
+      rename_model_files: ${{ steps.organize-inputs.outputs.RENAME_MODEL_FILES }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Issue Forms Body Parser
+        id: parse-issue
+        uses: zentered/issue-forms-body-parser@v2
+
+      - name: Organize Inputs
+        id: organize-inputs
+        run: |
+          echo "RAW_DATA=${{ toJSON(steps.parse-issue.outputs.data) }}" >> $GITHUB_ENV
+          echo ${{ toJSON(steps.parse-issue.outputs.data) }} | jq '
+          def test_input($input; $default):
+          if ($input == "*No response*" or $input == "None" or $input == null or $input == "") then $default else ($input | tostring | gsub("\\\\";""))  end;
+          {
+            "pack_url": .["java-pack-direct-download-url"].text[1:-1],
+            "default_pack_url": test_input(.["default-pack-direct-download-url"].text; "null"),
+            "merge_pack_url": test_input(.["bedrock-merge-pack-direct-download-url"].text; "null"),
+            "default_assets_version": test_input(.["default-assets-version"].text; "1.20"),
+            "block_material": test_input(.["block-material"].text; "alpha_test"),
+            "attachable_material": test_input(.["attachable-material"].text; "entity_alphatest_one_sided"),
+            "archive_scratch": test_input(.["archive-scratch-files"].text; "false"),
+            "rename_model_files": test_input(.["rename-model-files"].text; "false")
+          }' > inputs.json
+          
+          # Export outputs for other jobs
+          echo "PACK_URL=$(jq -r '.pack_url' inputs.json)" >> $GITHUB_OUTPUT
+          echo "DEFAULT_PACK_URL=$(jq -r '.default_pack_url' inputs.json)" >> $GITHUB_OUTPUT
+          echo "MERGE_PACK_URL=$(jq -r '.merge_pack_url' inputs.json)" >> $GITHUB_OUTPUT
+          echo "DEFAULT_ASSETS_VERSION=$(jq -r '.default_assets_version' inputs.json)" >> $GITHUB_OUTPUT
+          echo "BLOCK_MATERIAL=$(jq -r '.block_material' inputs.json)" >> $GITHUB_OUTPUT
+          echo "ATTACHABLE_MATERIAL=$(jq -r '.attachable_material' inputs.json)" >> $GITHUB_OUTPUT
+          echo "ARCHIVE_SCRATCH=$(jq -r '.archive_scratch' inputs.json)" >> $GITHUB_OUTPUT
+          echo "RENAME_MODEL_FILES=$(jq -r '.rename_model_files' inputs.json)" >> $GITHUB_OUTPUT
+
+  convert-pack:
+    name: Convert Pack
+    runs-on: ubuntu-latest
+    needs: get-pack-info
+    permissions:
+      contents: read
+      actions: write # Needed to allow cleanup on failure
+    
+    # Allow multiple requests to run in parallel
+    strategy:
+      matrix:
+        # This effectively runs the job once, but allows scaling if needed later
+        run: [1] 
+      max-parallel: 4
+      fail-fast: false
+
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache Default Assets
+        id: cache-default-assets
+        uses: actions/cache@v3
+        with:
+          path: /home/runner/work/_temp/_github_home/staging/default_assets.zip
+          key: ${{ runner.os }}-assets-${{ needs.get-pack-info.outputs.default_assets_version }}
+          enableCrossOsArchive: true
+
+      - name: Install System Dependencies
+        run: |
+          sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu|' /etc/apt/sources.list || true
+          sudo apt-get clean
+          sudo apt-get update
+          sudo apt-get install -y --fix-missing moreutils zip imagemagick ghostscript jq
+
+      - name: Install NPM Dependencies
+        run: |
+          npm install -g spritesheet-cli
+
+      - name: Prepare Workspace
+        run: |
+          mkdir -p staging
+          cp converter.sh staging/
+          cd staging
+          chmod +x converter.sh
+
+      - name: Download Input Pack
+        run: |
+          cd staging
+          echo "Downloading pack from: ${{ needs.get-pack-info.outputs.pack_url }}"
+          # Clean up any potential cookie jars to prevent 403 Forbidden on some hosts
+          rm -f .curlrc
+          curl --no-styled-output -#L -o input_pack.zip "${{ needs.get-pack-info.outputs.pack_url }}"
+          
+          if [[ "${{ needs.get-pack-info.outputs.merge_pack_url }}" != "null" ]]; then
+            echo "Downloading merge pack from: ${{ needs.get-pack-info.outputs.merge_pack_url }}"
+            curl --no-styled-output -#L -o merge_pack.zip "${{ needs.get-pack-info.outputs.merge_pack_url }}"
+          fi
+
+      - name: Run Conversion
+        id: convert-pack
+        run: |
+          cd staging
+          MERGE_ARG="${{ needs.get-pack-info.outputs.merge_pack_url }}"
+          if [ "$MERGE_ARG" == "null" ]; then
+            MERGE_ARG="null"
+          else
+            MERGE_ARG="merge_pack.zip"
+          fi
+
+          ./converter.sh input_pack.zip \
+            -w "false" \
+            -m ${MERGE_ARG} \
+            -a ${{ needs.get-pack-info.outputs.attachable_material }} \
+            -b ${{ needs.get-pack-info.outputs.block_material }} \
+            -f ${{ needs.get-pack-info.outputs.default_pack_url }} \
+            -v ${{ needs.get-pack-info.outputs.default_assets_version }} \
+            -r ${{ needs.get-pack-info.outputs.rename_model_files }} \
+            -s ${{ needs.get-pack-info.outputs.archive_scratch }} \
+            -u "true"
+
+      - name: Upload Successful Artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pack-Files-${{ github.run_id }}
+          path: |
+            staging/target/packaged/geyser_resources.mcpack
+            staging/target/packaged/geyser_addon.mcaddon
+            staging/target/geyser_mappings.json
+          retention-days: 7
+
+      - name: Upload Debug Logs (Always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Debug-Logs-${{ github.run_id }}
+          path: |
+            staging/target/scratch_files.zip
+            staging/config.json
+            staging/input_pack.zip
+          retention-days: 3
+
+  post-result:
+    name: Post Success
+    runs-on: ubuntu-latest
+    needs: [get-pack-info, convert-pack]
+    if: success() && needs.get-pack-info.result == 'success' && needs.convert-pack.result == 'success'
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    
+    steps:
+      - name: Post Success Comment
+        uses: peter-evans/create-or-update-comment@v3
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            ## :sparkles: Conversion Complete! :sparkles:
+            
+            You can download your files from the **Artifacts** section on the [Actions Run page][1].
+            
+            ### Instructions:
+            1. Download `Pack-Files-${{ github.run_id }}`.
+            2. Extract the zip file.
+            3. Upload `geyser_resources.mcpack` to the `packs` folder of your Geyser server.
+            4. Upload `geyser_mappings.json` to the `custom_mappings` folder of your Geyser server.
+            
+            [1]: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          reactions: 'rocket'
+
+      - name: Close Issue
+        uses: peter-evans/close-issue@v3
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          comment: "Automatically closing issue due to successful conversion."
+
+  conversion-failed:
+    name: Post Failure
+    runs-on: ubuntu-latest
+    needs: [get-pack-info, convert-pack]
+    # Run if parsing failed or conversion failed
+    if: failure() && (needs.get-pack-info.result == 'failure' || needs.convert-pack.result == 'failure')
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    
+    steps:
+      - name: Post Failure Comment
+        uses: peter-evans/create-or-update-comment@v3
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            ## :stop_sign: Conversion Failed :stop_sign:
+            
+            Please check the [workflow logs][1] for specific errors.
+            
+            **Job Status:**
+            - Input Parsing: *${{ needs.get-pack-info.result }}*
+            - Conversion: *${{ needs.convert-pack.result }}*
+            
+            If you believe this is a bug with the converter, please open a new issue with the logs attached.
+            
+            [1]: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          reactions: 'x'
+
+      - name: Close Issue
+        uses: peter-evans/close-issue@v3
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          comment: "Automatically closing issue due to failure."
